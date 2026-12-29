@@ -13,8 +13,6 @@ from typing import Callable
 
 from rank_bm25 import BM25Okapi
 
-import fs_tools
-
 Embed = Callable[[list[str]], list[list[float]]]
 
 
@@ -34,20 +32,25 @@ def _field(text: str, label: str) -> str:
     return match.group(1).strip()
 
 
-def load_candidates(directory: str = "resumes") -> list[Candidate]:
+def load_candidates(files, skipped: list[str] | None = None) -> list[Candidate]:
+    """Read every resume through the MCP client. A bad file is skipped and reported."""
+    entries = files.list_files("resumes")
     candidates = []
-    for entry in fs_tools.list_files(directory):
-        result = fs_tools.read_file(entry["path"])
-        if not result["success"]:
-            raise ValueError(f"{entry['path']}: {result['error']}")
-        text = result["content"]
-        candidates.append(Candidate(
-            id=entry["name"].rsplit(".", 1)[0],
-            name=_field(text, "Name"),
-            years=int(_field(text, "Years of experience")),
-            skills=tuple(s.strip() for s in _field(text, "Skills").split(",") if s.strip()),
-            text=text,
-        ))
+    for entry, result in zip(entries, files.read_many([e["path"] for e in entries])):
+        try:
+            if not result["success"]:
+                raise ValueError(result["error"])
+            text = result["content"]
+            candidates.append(Candidate(
+                id=entry["name"].rsplit(".", 1)[0],
+                name=_field(text, "Name"),
+                years=int(_field(text, "Years of experience")),
+                skills=tuple(s.strip() for s in _field(text, "Skills").split(",") if s.strip()),
+                text=text,
+            ))
+        except ValueError as exc:
+            if skipped is not None:
+                skipped.append(f"{entry['path']}: {exc}")
     return candidates
 
 

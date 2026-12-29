@@ -1,15 +1,17 @@
 """Six recruiter conversations run through the whole graph, with a scripted LLM (no API key)."""
 import json
 
+import filesystem_mcp_server as server
 import fs_tools
 from matching_agent import Command, build_agent
+from mcp_files import McpFiles
 from resume_search import ResumeIndex
 from tests.test_agent import INDEX
 
 REQ = {"must_have": ["React", "TypeScript"], "nice_to_have": [], "min_years": 3}
 
 
-def run(steps, index=INDEX):
+def run(steps, index=INDEX, files=None):
     """steps: (message, intent the model returns). Returns each reply and the final state."""
     intents = dict(steps)
 
@@ -22,7 +24,7 @@ def run(steps, index=INDEX):
             return json.dumps({"questions": ["Q one", "Q two"]})
         return json.dumps({"C1": "note one"})
 
-    agent, config = build_agent(llm, index), {"configurable": {"thread_id": "s"}}
+    agent, config = build_agent(llm, index, files=files), {"configurable": {"thread_id": "s"}}
     state = agent.invoke({"jd": "React developer"}, config)
     replies = []
     for message, _ in steps:
@@ -66,9 +68,11 @@ def test_flow_6_file_tools_read_search_and_save(tmp_path):
         (tmp_path / "resumes").mkdir()
         for c in INDEX.candidates:
             (tmp_path / "resumes" / f"{c.id}.txt").write_text(c.text, encoding="utf-8")
-        replies, _ = run([("read", {"action": "read", "names": ["C1"]}),
-                          ("find", {"action": "find", "names": ["C1"], "keyword": "typescript"}),
-                          ("screen", {"action": "screen"}), ("save", {"action": "save"})], ResumeIndex(INDEX.candidates))
+        with McpFiles(server.mcp) as files:
+            replies, _ = run([("read", {"action": "read", "names": ["C1"]}),
+                              ("find", {"action": "find", "names": ["C1"], "keyword": "typescript"}),
+                              ("screen", {"action": "screen"}), ("save", {"action": "save"})],
+                             ResumeIndex(INDEX.candidates), files)
         assert replies[0].startswith("Name: John Shah") and "TypeScript" in replies[1]
         saved = (tmp_path / "reports" / "match_report.md").read_text(encoding="utf-8")
         assert "John Shah" in saved and "Round 3" in saved and "Strengths:" in saved

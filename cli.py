@@ -1,12 +1,13 @@
 """Chat with the matching agent: python cli.py"""
 from gemini import Gemini
 from matching_agent import Command, build_agent
+from mcp_files import McpDb, McpFiles
 
 
-def main():
+def chat(files, db):
     gemini = Gemini()
     print("Loading and indexing resumes...")
-    agent = build_agent(gemini.llm, embed=gemini.embed)
+    agent = build_agent(gemini.llm, embed=gemini.embed, files=files, db=db)
     config = {"configurable": {"thread_id": "cli"}}
     prompt = "Paste a one-line job description (or a file in workspace/):\n> "
     payload = {"jd": input(prompt).strip()}
@@ -29,6 +30,11 @@ def main():
             message = input("> ").strip()
         payload = Command(resume=message)
     print("Goodbye.")
+
+
+def main():
+    with McpFiles() as files, McpDb() as db:  # starts both MCP servers as child processes
+        chat(files, db)
 
 
 if __name__ == "__main__":

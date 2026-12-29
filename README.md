@@ -1,6 +1,7 @@
-# Agentic Profile Matching
+# MCP Profile Matching
 
-A LangGraph agent that reads a job description, ranks 100 resumes, explains the ranking and takes feedback.
+A LangGraph agent that matches resumes to a job description. It reaches files and its database only
+through Model Context Protocol (MCP) servers, which speak JSON-RPC 2.0 over stdio.
 
 ## Setup (Windows PowerShell)
 
@@ -9,52 +10,66 @@ A LangGraph agent that reads a job description, ranks 100 resumes, explains the 
     pip install -r requirements.txt
     Copy-Item .env.example .env        # then add your GEMINI_API_KEY
     python scripts/generate_resumes.py
-    python cli.py
+    python cli.py                      # starts both MCP servers itself
 
-The first line you type is the job description. After the top 10 appears you can say, for example:
-compare the top 3, why did X rank above Y, add Docker as a must-have, run the full screening,
-write interview questions for C049, save, done.
+To see the server on its own: `python scripts/show_mcp.py`
 
-## State machine
+## Agent and MCP interaction
 
 ```mermaid
 graph TD
-    START([START]) --> parse_jd
-    parse_jd --> extract_requirements
-    extract_requirements --> search_resumes
-    search_resumes --> rank_candidates
-    rank_candidates --> generate_report
-    generate_report --> human_feedback
+    START([START]) --> parse_jd --> extract_requirements --> search_resumes
+    search_resumes --> rank_candidates --> generate_report --> human_feedback
     human_feedback -->|question or action| act
     act --> human_feedback
     human_feedback -->|requirements changed| search_resumes
     human_feedback -->|done| FINISH([END])
+
+    parse_jd -.->|read_file| FS[[filesystem MCP server]]
+    search_resumes -.->|index loaded at startup: list_files, batch_process| FS
+    act -.->|resume resource, search, write, watch| FS
+    act -.->|save_screening, candidate_history| DB[[screening database MCP server]]
+    FS --> FILES[(workspace folder)]
+    DB --> SQL[(SQLite)]
 ```
 
-`human_feedback` pauses the graph with `interrupt()`. `act` answers and returns to it; a refinement
-goes back to `search_resumes` and reports how the ranking changed.
+## Filesystem server (`filesystem_mcp_server.py`)
 
-## How it works
+| Kind | Name | Purpose |
+|---|---|---|
+| Tool | `read_file`, `list_files`, `write_file`, `search_in_file` | The Milestone 1 file tools |
+| Tool | `watch_directory` | Files added, changed or removed since a cursor |
+| Tool | `batch_process` | Read or search many files; one bad file does not fail the batch |
+| Resource | `config://server`, `resumes://list`, `resume://{candidate_id}` | Read-only data |
 
-- **State** (`AgentState`): conversation history, requirements, matches, per-candidate results and shortlist.
-- **Division of work:** the LLM extracts requirements, classifies messages, analyses resumes and writes
-  questions. Code calculates scores, order and hire decisions.
-- **Order:** candidates with fewer unmet requirements come first, then by score (60 must-have, 20 experience,
-  10 nice-to-have, 10 search relevance).
-- **Decision:** no gaps = HIRE, one gap = BORDERLINE, otherwise NO HIRE.
-- **Search:** BM25 and Gemini embeddings merged with reciprocal rank fusion.
-- **Tools:** `agent_tools.py` (extract, compare, interview questions), `fs_tools.py` (file tools),
-  `resume_search.py` (RAG search). The graph picks a tool from the classified intent.
+Actions are tools and read-only data is offered as resources. File problems are tool results marked
+`isError`. Unknown methods and resources are JSON-RPC errors with a numeric code.
 
-## Tests
+Configuration (`.env`): `FS_ASSISTANT_ROOT`, `MCP_MAX_BATCH`, `MCP_CONCURRENCY`, `MCP_MAX_WAIT_S`,
+`SCREENING_DB`. Paths outside the root folder are refused.
+
+## Database server (`screening_db_mcp_server.py`)
+
+`save_screening` writes a run in one transaction and is idempotent. `candidate_history` and the
+`screenings://latest` resource read it back.
+
+## Test scenarios
 
     python -m pytest -q
 
-Tests use a scripted LLM, so they need no API key. `tests/test_scenarios.py` holds six conversation flows.
-They check the graph and the rules, not how well Gemini understands a message.
+| Scenario | File |
+|---|---|
+| Discovery, resources, errors, batch, watch, raw JSON-RPC | `tests/test_mcp_server.py` |
+| New resume detected, ranked and report saved over stdio | `tests/test_agent_mcp.py` |
+| Agent using both servers; rollback and duplicate saves | `tests/test_database_mcp.py` |
+| Six recruiter conversations | `tests/test_scenarios.py` |
+
+Tests use a scripted LLM, so they need no API key.
 
 ## Limitations
 
-- The resumes are synthetic and follow one format (`Name:`, `Years of experience:`, `Skills:`).
-- Skills match by exact name (case ignored), so "ReactJS" does not match "React".
-- Conversation memory lasts until the program closes.
+- Resumes are synthetic and follow one format. Skills match by exact name.
+- `watch_directory` is polled on request, and its cursors are lost when the server restarts.
+- The model classifies each message and the graph calls the matching MCP tool; it does not use
+  native model tool-calling.
+- Only stdio transport is used; there is no authentication or remote deployment.

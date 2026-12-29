@@ -15,7 +15,6 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-import fs_tools
 from agent_tools import (LLM, ask_json, compare_candidates, extract_requirements,
                          generate_interview_questions)
 from resume_search import ResumeIndex, load_candidates, rank, score
@@ -29,6 +28,8 @@ screen: deep analysis and hire/no-hire of the shortlist.
 read: show a resume. Field names (one).
 find: search inside a resume. Fields names (one), keyword.
 save: save the report.
+check_new: look for new, changed or removed resumes.
+history: earlier saved screening decisions. Field names (one).
 done: the recruiter is finished.
 unknown: anything else.
 Names may be a full name, first name or id like C007."""
@@ -100,17 +101,40 @@ def reason(a: dict, b: dict) -> str:
     return f"{a['name']} is ahead mainly on {', '.join(ahead)}. {b['name']} is missing: {missing}."
 
 
-def build_agent(llm: LLM, index: ResumeIndex | None = None, embed=None):
-    index = index or ResumeIndex(load_candidates(), embed=embed)
+def build_agent(llm: LLM, index: ResumeIndex | None = None, embed=None, files=None, db=None):
+    """files is an McpFiles client: the agent's only way to reach the file system."""
+    cursor = files.watch()["cursor"] if files else None  # watch first, so nothing is missed
+    index = index or ResumeIndex(load_candidates(files), embed=embed)
     people = {c.id: c for c in index.candidates}
+
+    def check_new(state):
+        nonlocal cursor, index
+        seen = files.watch(cursor)
+        found = {k: seen[k] for k in ("added", "changed", "removed") if seen[k]}
+        if not found:
+            cursor = seen["cursor"]
+            return "No new, changed or removed resumes.", {}
+        skipped: list[str] = []
+        index = ResumeIndex(load_candidates(files, skipped), embed=embed)
+        people.clear()
+        people.update({c.id: c for c in index.candidates})
+        cursor = seen["cursor"]  # only after a successful reload
+        ranked = rank_candidates(state)
+        reply = "\n".join(f"{k}: {', '.join(v)}" for k, v in found.items())
+        reply += "".join(f"\nSkipped {s}" for s in skipped)
+        reply += "\n\n" + table({**state, **ranked}) + "\n\nChanges:\n"
+        old_names = state["results"]
+        kept = [c for c in state["shortlist"] if c in people]
+        reply += changes(kept, ranked["shortlist"], people)
+        reply += "".join(f"\n{old_names[c]['name']} ({c}) was removed" for c in state["shortlist"] if c not in people)
+        return reply, {**ranked, "screening": ""}
 
     def parse_jd(state):
         jd = state["jd"].strip()
         if jd.lower().endswith((".txt", ".md", ".pdf", ".docx")) and "\n" not in jd:
-            result = fs_tools.read_file(jd)
-            if not result["success"]:
-                raise ValueError(result["error"])
-            jd = result["content"]
+            if files is None:
+                raise ValueError("Reading a job description file needs the MCP server.")
+            jd = files.read_file(jd)
         return {"jd": jd, "history": [{"role": "user", "content": jd}]}
 
     def requirements_node(state):
@@ -200,20 +224,33 @@ def build_agent(llm: LLM, index: ResumeIndex | None = None, embed=None):
             elif action == "screen":
                 reply = screen(state)
                 extra = {"screening": reply}
-            elif action in ("read", "find") and ids:
-                files = {f["name"].rsplit(".", 1)[0]: f["path"] for f in fs_tools.list_files("resumes")}
-                if action == "read":
-                    reply = fs_tools.read_file(files[ids[0]])["content"]
-                else:
-                    found = fs_tools.search_in_file(files[ids[0]], intent.get("keyword") or "")
-                    reply = ("\n".join(m["context"] for m in found["matches"]) or "No match."
-                             if found["success"] else found["error"])
+                if db is not None:
+                    rows = [{"candidate_id": c, "name": results[c]["name"], "score": results[c]["score"],
+                             "decision": decide(results[c])} for c in state["shortlist"]]
+                    try:
+                        saved = db.save_screening(state["requirements"], rows)
+                        reply += f"\n\nStored in the database as run {saved['run_id']} ({saved['added']} new rows)."
+                    except ValueError as exc:  # keep the report even if the database fails
+                        reply += f"\n\nNot stored in the database: {exc}"
+            elif action == "history" and ids:
+                past = db.history(ids[0]) if db is not None else []
+                reply = "\n".join(f"{h['created']}  run {h['run_id']}  {h['name']}: {h['decision']} "
+                                  f"(score {h['score']})" for h in past) or "No saved screenings for that candidate."
+            elif action in ("read", "find", "save", "check_new") and files is None:
+                reply = "That needs the MCP server."
+            elif action == "read" and ids:
+                reply = files.resource(f"resume://{ids[0]}")
+            elif action == "find" and ids:
+                paths = {f["name"].rsplit(".", 1)[0]: f["path"] for f in files.list_files("resumes")}
+                matches = files.search_in_file(paths[ids[0]], intent.get("keyword") or "")
+                reply = "\n".join(x["context"] for x in matches) or "No match."
             elif action == "save":
-                saved = fs_tools.write_file("reports/match_report.md", "\n\n".join(filter(None, [table(state), state.get("screening")])),
-                                            overwrite=True)
-                reply = f"Saved to {saved['filepath']}" if saved["success"] else saved["error"]
+                report = "\n\n".join(filter(None, [table(state), state.get("screening")]))
+                reply = f"Saved to {files.write_file('reports/match_report.md', report)}"
+            elif action == "check_new":
+                reply, extra = check_new(state)
             else:
-                reply = "I can refine requirements, compare, explain rankings, screen, write questions or save."
+                reply = "I can refine requirements, compare, explain rankings, screen, write questions, save or check for new resumes."
         except ValueError as exc:
             reply = str(exc)
         return {**extra, "reply": reply, "history": state["history"] + [{"role": "assistant", "content": reply}]}

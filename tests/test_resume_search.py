@@ -1,6 +1,8 @@
 import pytest
 
+import filesystem_mcp_server as server
 import fs_tools
+from mcp_files import McpFiles
 from resume_search import Candidate, ResumeIndex, load_candidates, rank, score
 from scripts.generate_resumes import generate
 
@@ -40,7 +42,8 @@ def test_loads_100_generated_resumes_and_returns_top_10(tmp_path):
     fs_tools.set_root(tmp_path)
     try:
         generate(tmp_path / "resumes")
-        candidates = load_candidates()
+        with McpFiles(server.mcp) as files:
+            candidates = load_candidates(files)
         top = rank(ResumeIndex(candidates), REQ)
         assert len(candidates) == 100 and len(top) == 10
         order = [(len(r["gaps"]), -r["score"]) for r in top]
